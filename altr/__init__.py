@@ -1,3 +1,3 @@
-"""AltR: lee en voz alta el texto seleccionado con un atajo global (Windows)."""
+"""AltR: lee en voz alta el texto seleccionado con un atajo global."""
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"

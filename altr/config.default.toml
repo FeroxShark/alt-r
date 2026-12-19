@@ -10,7 +10,7 @@
 # Atajo para leer la selección. Combinaciones: alt, ctrl, shift, win + una tecla
 # (letra, número, f1..f24, space, enter, esc, tab, up, down, left, right...).
 # Ejemplos: "ctrl+alt+r", "ctrl+alt+l", "win+shift+s"
-# (No uses "alt+r" solo: la NVIDIA App / GeForce Experience lo reserva para su overlay.)
+# (En Windows no uses "alt+r" solo: la NVIDIA App / GeForce Experience lo reserva para su overlay.)
 hotkey = "ctrl+alt+r"
 
 # Atajo para cortar la lectura. Dejalo vacío ("") para no usar ninguno
@@ -20,17 +20,17 @@ stop_hotkey = "ctrl+alt+s"
 # Si no hay nada seleccionado, leer lo que hay en el portapapeles.
 clipboard_fallback = true
 
-# AltR copia la selección con Ctrl+C. Si es true, después te devuelve el
-# portapapeles como estaba (sólo texto; una imagen copiada se pierde).
+# Sólo Windows: AltR copia la selección con Ctrl+C. Si es true, después te devuelve el
+# portapapeles como estaba (sólo texto; una imagen copiada se pierde). En Linux no aplica.
 restore_clipboard = true
 
-# Programas donde AltR NO manda Ctrl+C (en una terminal, Ctrl+C interrumpe lo que
+# Sólo Windows: programas donde AltR NO manda Ctrl+C (en una terminal, Ctrl+C interrumpe lo que
 # esté corriendo). Ahí lee directamente el portapapeles: copiá el texto vos
-# (seleccionar y Ctrl+Shift+C, o clic derecho) y apretá el atajo.
+# (seleccionar y Ctrl+Shift+C, o clic derecho) y apretá el atajo. En Linux no aplica.
 clipboard_only_apps = ["WindowsTerminal.exe", "cmd.exe", "powershell.exe", "pwsh.exe",
                        "conhost.exe", "wezterm-gui.exe", "alacritty.exe", "mintty.exe"]
 
-# Avisos de Windows (globos de la bandeja) cuando algo falla.
+# Avisos del sistema (notificaciones de la bandeja) cuando algo falla.
 notifications = true
 
 # Una vez por día, al arrancar, AltR mira en GitHub si hay una versión nueva y te avisa con
@@ -64,8 +64,8 @@ enabled = true
 # a este lugar.
 position = "top-center"
 
-# En qué monitor: "active" (el que tiene el mouse), "primary" (el principal) o
-# el número de monitor: 1, 2, 3... (como los ordena Windows).
+# En qué monitor: "active" (el que tiene el mouse en Windows, o el enfocado en Linux/Hyprland),
+# "primary" (el principal) o el número de monitor: 1, 2, 3...
 monitor = "active"
 
 # Opacidad del fondo, de 0.3 (muy transparente) a 1.0 (opaco). 0.925 es el
@@ -121,7 +121,7 @@ model = "gpt-4o-mini-tts"
 voice = "alloy"
 
 # NOMBRE de la variable de entorno donde guardás la clave (no pongas la clave acá).
-# Para crearla, en PowerShell:  setx OPENAI_API_KEY "sk-..."   y volvé a iniciar sesión.
+# Para crearla, en PowerShell:  setx OPENAI_API_KEY "sk-..."   (en Linux, exportala en tu sesión).
 # Para un servidor local sin clave, dejalo vacío ("").
 api_key_env = "OPENAI_API_KEY"
 
@@ -137,8 +137,8 @@ timeout = 60
 
 [command]
 # Para motores locales por línea de comandos. AltR corre este programa una vez
-# por cada trozo de texto. Cada elemento va entre comillas; en las rutas de
-# Windows usá barras normales (C:/piper/piper.exe) o doble barra invertida.
+# por cada trozo de texto. Cada elemento va entre comillas; en Windows usá
+# barras normales (C:/piper/piper.exe) o doble barra invertida.
 #
 # Se reemplazan estos textos:
 #   {output}        archivo de audio que tiene que generar el programa

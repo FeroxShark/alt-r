@@ -1,9 +1,12 @@
 """Modelo de la ventana de Configuración (SettingsController), sin Windows ni internet."""
+import gc
 import os
 import tempfile
+import threading
 import time
 import tomllib
 import unittest
+import weakref
 from pathlib import Path
 from unittest import mock
 
@@ -214,6 +217,74 @@ class SettingsTests(unittest.TestCase):
         with mock.patch("altr.secrets.get_api_key", return_value="guardada"):
             self.assertEqual(OpenAIProvider(cfg)._api_key(), "guardada")
 
+    def test_secrets_probe_short_circuits_when_unavailable(self):
+        with mock.patch("altr.secrets.available", return_value=False), \
+             mock.patch("altr.secrets.get_api_key") as get_key:
+            self.assertEqual(secrets.probe(), (False, False))
+            get_key.assert_not_called()
+        with mock.patch("altr.secrets.available", return_value=True), \
+             mock.patch("altr.secrets.get_api_key", return_value="sk-ok"):
+            self.assertEqual(secrets.probe(), (True, True))
+
+    def test_linux_keyring_probe_is_async_and_non_blocking(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_probe():
+            started.set()
+            release.wait(5)
+            return True, True
+
+        with mock.patch("altr.secrets.probe", side_effect=slow_probe):
+            t0 = time.monotonic()
+            ctl, _, _ = self.make(is_windows=False)
+            dt = time.monotonic() - t0
+            self.assertLess(dt, 0.5, f"abrir Configuración bloqueó la interfaz {dt:.2f}s")
+            self.assertTrue(started.wait(2))
+            self.assertTrue(ctl.keyChecking)
+            self.assertFalse(ctl.keyAvailable)
+            self.assertFalse(ctl.keyStored)
+
+            changes = []
+            ctl.keyChanged.connect(lambda: changes.append((ctl.keyChecking, ctl.keyAvailable, ctl.keyStored)))
+            release.set()
+            self.assertTrue(wait_for(lambda: self.qapp.processEvents() or not ctl.keyChecking))
+            self.assertTrue(ctl.keyAvailable)
+            self.assertTrue(ctl.keyStored)
+            self.assertIn((False, True, True), changes)
+
+    def test_windows_keyring_probe_stays_synchronous(self):
+        with mock.patch("altr.secrets.available", return_value=True), \
+             mock.patch("altr.secrets.get_api_key", return_value="sk-win"):
+            ctl, _, _ = self.make(is_windows=True)
+            self.assertFalse(ctl.keyChecking)
+            self.assertTrue(ctl.keyAvailable)
+            self.assertTrue(ctl.keyStored)
+
+    def test_openai_test_voice_without_key_does_not_block_ui(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_get_key():
+            started.set()
+            release.wait(5)
+            return ""
+
+        ctl, _, _ = self.make(is_windows=False)
+        ctl.set("tts.provider", "openai")
+        ctl.set("openai.api_key_env", "ALTR_TEST_ENV_AUSENTE_XYZ")
+        ctl._backend_factory = FakeBackend
+        with mock.patch("altr.secrets.get_api_key", side_effect=slow_get_key):
+            t0 = time.monotonic()
+            ctl.testVoice()
+            dt = time.monotonic() - t0
+            self.assertLess(dt, 0.5, f"testVoice con openai bloqueó la interfaz {dt:.2f}s")
+            self.assertTrue(ctl.testing)
+            self.assertTrue(started.wait(2))
+            release.set()
+            self.assertTrue(wait_for(lambda: self.qapp.processEvents() or not ctl.testing))
+            self.assertIn("API key", ctl.testMessage)
+
     def test_request_file(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"ALTR_HOME": d}):
             self.assertIsNone(settings.take_request())
@@ -288,6 +359,7 @@ class SettingsTests(unittest.TestCase):
     def test_every_section_renders(self):
         with tempfile.TemporaryDirectory() as d:
             win = settings.SettingsWindow(Path(d) / "config.toml", platform=FakePlatform(), demo=True)
+            self.addCleanup(win.close)
             self.assertTrue(win.created, win.error)
             win.view.show()
             for sec in settings.SECTIONS:
@@ -295,7 +367,7 @@ class SettingsTests(unittest.TestCase):
                 self.qapp.processEvents()
                 img = win.grab()
                 self.assertFalse(img.isNull(), sec)
-            win.view.hide()
+            win.close()
 
     def test_window_and_cli_screenshot(self):
         with tempfile.TemporaryDirectory() as d:
@@ -311,6 +383,188 @@ class SettingsTests(unittest.TestCase):
         args = cli.build_parser().parse_args(["--settings", "voz"])
         self.assertEqual(args.settings, "voz")
         self.assertEqual(cli.build_parser().parse_args(["--settings"]).settings, "")
+
+
+def _walk_qml(item, *, skip_hidden=False):
+    """Recorre todos los ítems QML descendientes de `item`."""
+    if skip_hidden and not item.property("visible"):
+        return
+    yield item
+    for ch in item.childItems():
+        yield from _walk_qml(ch, skip_hidden=skip_hidden)
+
+
+@unittest.skipUnless(HAVE_QT, "falta PySide6")
+class SettingsWindowTests(unittest.TestCase):
+    """Pruebas de ventana, ciclo de vida y textos según plataforma (no requieren tomlkit)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.qapp = ensure_qapp()
+
+    def _capture_qt_warnings(self):
+        from PySide6.QtCore import qInstallMessageHandler
+        msgs: list[str] = []
+        prev = qInstallMessageHandler(lambda _mode, _ctx, msg: msgs.append(msg))
+        self.addCleanup(qInstallMessageHandler, prev)
+        return msgs
+
+    def test_close_tears_down_qml_without_null_ctl_errors(self):
+        msgs = self._capture_qt_warnings()
+        with tempfile.TemporaryDirectory() as d:
+            win = settings.SettingsWindow(Path(d) / "config.toml", platform=FakePlatform(), demo=True)
+            self.assertTrue(win.created, win.error)
+            win.view.show()
+            self.qapp.processEvents()
+            win.close()
+            win.close()  # idempotente
+            self.assertFalse(win.created)
+            self.assertIsNone(win.view)
+            del win
+            gc.collect()
+            self.qapp.processEvents()
+        qml_errs = [m for m in msgs if "TypeError" in m or "of null" in m]
+        self.assertEqual(qml_errs, [])
+
+    def test_dropped_window_frees_without_gc_or_null_ctl_errors(self):
+        msgs = self._capture_qt_warnings()
+        gc.collect()
+        gc.disable()
+        self.addCleanup(gc.enable)
+        with tempfile.TemporaryDirectory() as d:
+            win = settings.SettingsWindow(Path(d) / "config.toml", platform=FakePlatform(), demo=True)
+            win.view.show()
+            self.qapp.processEvents()
+            ref = weakref.ref(win)
+            del win
+            self.assertIsNone(ref())
+            self.qapp.processEvents()
+        qml_errs = [m for m in msgs if "TypeError" in m or "of null" in m]
+        self.assertEqual(qml_errs, [])
+
+    def test_platform_texts_and_visibility_linux_vs_windows(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "config.toml"
+            # Linux
+            w_lin = settings.SettingsWindow(cfg, platform=FakePlatform(taken={"alt+r"}),
+                                            demo=True, is_windows=False)
+            self.addCleanup(w_lin.close)
+            self.assertFalse(w_lin.ctl.isWindows)
+            self.assertEqual(w_lin.ctl.monitorOptions[0]["t"], "El enfocado")
+            self.assertNotIn("NVIDIA", w_lin.ctl.checkHotkey("read", "alt+r")["msg"])
+            lin_rows = [it for it in _walk_qml(w_lin.root) if it.property("toggleKey") == "general.restore_clipboard"]
+            self.assertEqual(len(lin_rows), 1)
+            self.assertFalse(lin_rows[0].isVisible())
+            lin_texts = []
+            for sec in ("atajos", "api", "general"):
+                w_lin.select(sec)
+                self.qapp.processEvents()
+                lin_texts.extend(str(it.property("text")) for it in _walk_qml(w_lin.root, skip_hidden=True)
+                                 if it.property("text") is not None)
+            self.assertFalse(any("NVIDIA" in t for t in lin_texts))
+            self.assertFalse(any("Ctrl+C" in t for t in lin_texts))
+            self.assertTrue(any("Iniciar AltR con la sesión" in t for t in lin_texts))
+            self.assertTrue(any("llavero del sistema" in t for t in lin_texts))
+            w_lin.close()
+
+            # Windows
+            with mock.patch("altr.secrets.available", return_value=True):
+                w_win = settings.SettingsWindow(cfg, platform=FakePlatform(taken={"alt+r"}),
+                                                demo=True, is_windows=True)
+            self.addCleanup(w_win.close)
+            self.assertTrue(w_win.ctl.isWindows)
+            self.assertEqual(w_win.ctl.monitorOptions[0]["t"], "El del mouse")
+            self.assertIn("NVIDIA", w_win.ctl.checkHotkey("read", "alt+r")["msg"])
+            w_win.select("atajos")
+            w_win.view.show()
+            self.qapp.processEvents()
+            win_rows = [it for it in _walk_qml(w_win.root) if it.property("toggleKey") == "general.restore_clipboard"]
+            self.assertEqual(len(win_rows), 1)
+            self.assertTrue(win_rows[0].isVisible())
+            win_texts = [str(it.property("text")) for it in _walk_qml(w_win.root) if it.property("text") is not None]
+            self.assertTrue(any("NVIDIA" in t for t in win_texts))
+            self.assertTrue(any("Iniciar AltR con Windows" in t for t in win_texts))
+            self.assertTrue(any("Administrador de credenciales de Windows" in t for t in win_texts))
+            w_win.close()
+
+    def test_run_settings_screenshot_tears_down_cleanly(self):
+        msgs = self._capture_qt_warnings()
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "config.toml"
+            shot = Path(d) / "s.png"
+            lines = []
+            rc = settings.run_settings(cfg, screenshot=str(shot), say=lines.append, platform=FakePlatform())
+            self.assertEqual(rc, 0, lines)
+            self.assertTrue(shot.exists())
+            gc.collect()
+            self.qapp.processEvents()
+        qml_errs = [m for m in msgs if "TypeError" in m or "of null" in m]
+        self.assertEqual(qml_errs, [])
+
+    @unittest.skipUnless(os.name != "nt", "tamaño fijo sólo en Linux/Wayland")
+    def test_linux_settings_window_sets_fixed_size_for_floating(self):
+        with tempfile.TemporaryDirectory() as d:
+            win = settings.SettingsWindow(Path(d) / "config.toml", platform=FakePlatform(), demo=True)
+            self.addCleanup(win.close)
+            self.assertTrue(win.created, win.error)
+            w, h = int(win.root.property("width")), int(win.root.property("height"))
+            self.assertEqual((w, h), (832, 608))
+            self.assertEqual((win.view.minimumWidth(), win.view.minimumHeight()), (w, h))
+            self.assertEqual((win.view.maximumWidth(), win.view.maximumHeight()), (w, h))
+
+    def test_surface_and_chrome_linux_opaque_vs_windows_shadow(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "config.toml"
+            # Linux: llena la superficie sin margen, sin borde ni sombra propia, fondo opaco
+            w_lin = settings.SettingsWindow(cfg, platform=FakePlatform(), demo=True, is_windows=False)
+            self.addCleanup(w_lin.close)
+            self.assertEqual(int(w_lin.root.property("m")), 0)
+            self.assertEqual((int(w_lin.root.property("width")), int(w_lin.root.property("height"))), (832, 608))
+            self.assertEqual(w_lin.view.color().alpha(), 255)
+            self.assertEqual(w_lin.view.format().alphaBufferSize(), 0)
+            w_lin.view.show()
+            self.qapp.processEvents()
+            img_lin = w_lin.grab()
+            self.assertFalse(img_lin.isNull())
+            self.assertEqual(img_lin.pixelColor(0, 0).alpha(), 255)
+            w_lin.close()
+
+            # Windows: conserva margen 24 px, fondo transparente y sombra propia
+            with mock.patch("altr.secrets.available", return_value=True), \
+                 mock.patch("altr.secrets.get_api_key", return_value=""):
+                w_win = settings.SettingsWindow(cfg, platform=FakePlatform(), demo=True, is_windows=True)
+            self.addCleanup(w_win.close)
+            self.assertEqual(int(w_win.root.property("m")), 24)
+            self.assertEqual((int(w_win.root.property("width")), int(w_win.root.property("height"))), (880, 656))
+            self.assertEqual(w_win.view.color().alpha(), 0)
+            self.assertEqual(w_win.view.format().alphaBufferSize(), 8)
+            w_win.view.show()
+            self.qapp.processEvents()
+            img_win = w_win.grab()
+            self.assertFalse(img_win.isNull())
+            self.assertEqual(img_win.pixelColor(0, 0).alpha(), 0)
+            w_win.close()
+
+    def test_linux_api_section_shows_consulting_while_keyring_loads(self):
+        release = threading.Event()
+        with mock.patch("altr.secrets.probe", side_effect=lambda: (release.wait(5), (False, False))[1]):
+            with tempfile.TemporaryDirectory() as d:
+                win = settings.SettingsWindow(Path(d) / "config.toml", platform=FakePlatform(),
+                                              demo=True, is_windows=False)
+                self.addCleanup(lambda: (release.set(), win.close()))
+                win.select("api")
+                win.view.show()
+                self.qapp.processEvents()
+                texts = [str(it.property("text")) for it in _walk_qml(win.root, skip_hidden=True)
+                         if it.property("text") is not None]
+                self.assertTrue(any("Consultando" in t for t in texts), texts)
+                release.set()
+                self.assertTrue(wait_for(lambda: self.qapp.processEvents() or not win.ctl.keyChecking))
+                texts_after = [str(it.property("text")) for it in _walk_qml(win.root, skip_hidden=True)
+                               if it.property("text") is not None]
+                self.assertFalse(any("Consultando" in t for t in texts_after), texts_after)
+                self.assertTrue(any("no tiene llavero" in t for t in texts_after), texts_after)
+                win.close()
 
 
 if __name__ == "__main__":

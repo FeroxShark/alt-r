@@ -1,6 +1,6 @@
-"""La clave de la API guardada fuera del config.toml: en Windows, en el Administrador de
-credenciales (vía keyring), cifrada con la cuenta del usuario. Si keyring no está o no tiene un
-sistema donde guardar (Linux sin llavero), `available()` da False y se sigue con la variable de
+"""La clave de la API guardada fuera del config.toml: en el Administrador de credenciales de Windows
+o en el llavero del sistema en Linux (vía keyring), cifrada con la cuenta del usuario. Si keyring
+no está o no tiene un sistema donde guardar, `available()` da False y se sigue con la variable de
 entorno de siempre."""
 from __future__ import annotations
 
@@ -30,6 +30,13 @@ def available() -> bool:
         return False
     # "fail.Keyring" y "null.Keyring" son los de mentira (prioridad 0): no guardan nada
     return getattr(backend, "priority", 0) > 0 or type(backend).__module__.endswith("Windows")
+
+
+def probe() -> tuple[bool, bool]:
+    """(disponible, hay_clave): consulta el llavero en un solo paso."""
+    if not available():
+        return False, False
+    return True, bool(get_api_key())
 
 
 def get_api_key() -> str:

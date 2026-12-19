@@ -115,9 +115,7 @@ def run_demo(cfg: Config | None = None, screenshot: str | None = None,
         check("la ventana se oculta", pump(lambda: not ov.view.isVisible(), 2))
     finally:
         reader.stop()
-        ov.timer.stop()
-        if ov.view is not None:
-            ov.view.hide()
+        ov.close()
     if problems:
         say("Demo con fallas: " + "; ".join(problems))
         return 1

@@ -5,10 +5,17 @@ toca ninguna API: se puede probar en cualquier sistema.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
 MOD_SHIFT = 0x0004
 MOD_WIN = 0x0008
+
+HYPR_MOD_SHIFT = 1
+HYPR_MOD_CTRL = 4
+HYPR_MOD_ALT = 8
+HYPR_MOD_SUPER = 64
 
 _MODS = {
     "alt": MOD_ALT, "ctrl": MOD_CONTROL, "control": MOD_CONTROL,
@@ -56,3 +63,75 @@ def parse_hotkey(text: str) -> tuple[int, int]:
     if mods == 0 and not (key.startswith("f") and key[1:].isdigit()):
         raise HotkeyError("necesita al menos un modificador (alt, ctrl, shift o win)")
     return mods, vk
+
+
+_VK_TO_HYPR = {
+    0x20: "SPACE", 0x0D: "RETURN", 0x09: "TAB", 0x1B: "ESCAPE",
+    0x08: "BACKSPACE", 0x2E: "DELETE", 0x2D: "INSERT",
+    0x24: "HOME", 0x23: "END", 0x21: "PAGE_UP", 0x22: "PAGE_DOWN",
+    0x25: "LEFT", 0x26: "UP", 0x27: "RIGHT", 0x28: "DOWN",
+    0x13: "PAUSE", 0x2C: "PRINT",
+    0xBC: "COMMA", 0xBE: "PERIOD", 0xBD: "MINUS", 0xBB: "PLUS",
+    0xBA: "SEMICOLON", 0xBF: "SLASH",
+}
+
+_HYPR_KEY_ALIASES = {
+    "enter": "return", "esc": "escape",
+    "prior": "page_up", "pageup": "page_up",
+    "next": "page_down", "pagedown": "page_down",
+    "printscreen": "print", "del": "delete", "ins": "insert",
+    "bksp": "backspace",
+}
+
+_MOD_TO_HYPR = (
+    (MOD_CONTROL, "CTRL", HYPR_MOD_CTRL),
+    (MOD_ALT, "ALT", HYPR_MOD_ALT),
+    (MOD_SHIFT, "SHIFT", HYPR_MOD_SHIFT),
+    (MOD_WIN, "SUPER", HYPR_MOD_SUPER),
+)
+
+
+def normalize_hyprland_key(key: str) -> str:
+    """Normaliza un nombre de tecla de Hyprland/XKB para comparar atajos."""
+    k = key.strip().lower()
+    return _HYPR_KEY_ALIASES.get(k, k)
+
+
+@dataclass(frozen=True)
+class HyprlandHotkey:
+    """Atajo validado listo para Hyprland (Lua, .conf y comparación en hyprctl -j binds)."""
+    mods: tuple[str, ...]
+    key: str
+    modmask: int
+
+    @property
+    def lua_combo(self) -> str:
+        return " + ".join((*self.mods, self.key))
+
+    @property
+    def conf_mods(self) -> str:
+        return " ".join(self.mods)
+
+    @property
+    def norm_key(self) -> str:
+        return normalize_hyprland_key(self.key)
+
+
+def to_hyprland(text: str) -> HyprlandHotkey:
+    """Convierte un atajo tipo 'ctrl+alt+r' al formato de Hyprland (pasa por parse_hotkey)."""
+    mods, vk = parse_hotkey(text)
+    h_mods: list[str] = []
+    mask = 0
+    for bit, name, hbit in _MOD_TO_HYPR:
+        if mods & bit:
+            h_mods.append(name)
+            mask |= hbit
+    if 0x41 <= vk <= 0x5A or 0x30 <= vk <= 0x39:
+        key = chr(vk)
+    elif 0x70 <= vk <= 0x87:
+        key = f"F{vk - 0x70 + 1}"
+    elif vk in _VK_TO_HYPR:
+        key = _VK_TO_HYPR[vk]
+    else:
+        raise HotkeyError(f"tecla no soportada en Hyprland ({vk:#x})")
+    return HyprlandHotkey(tuple(h_mods), key, mask)

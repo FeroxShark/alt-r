@@ -2,7 +2,10 @@
 import io
 import json
 import os
+import stat
+import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 from pathlib import Path
@@ -12,6 +15,11 @@ from altr import updates
 
 
 class VersionTests(unittest.TestCase):
+    def test_repo_urls(self):
+        self.assertEqual(updates.REPO, "FeroxShark/alt-r")
+        self.assertIn("FeroxShark/alt-r/main/install.ps1", updates.INSTALL_URL)
+        self.assertIn("FeroxShark/alt-r/main/install.sh", updates.INSTALL_SH_URL)
+
     def test_parse(self):
         self.assertEqual(updates.parse_version("v0.2.1"), (0, 2, 1))
         self.assertEqual(updates.parse_version("1.0"), (1, 0))
@@ -91,35 +99,130 @@ class DailyCheckTests(unittest.TestCase):
 
 
 class InstallerTests(unittest.TestCase):
-    GOOD = "function Install-AltR { }\n" + "# relleno\n" * 80
+    GOOD_PS1 = "function Install-AltR { }\n" + "# relleno\n" * 80
+    GOOD_SH = "#!/usr/bin/env bash\naltr_install_main() { :; }\n" + "# relleno\n" * 80
 
-    def test_download_validates(self):
+    def test_can_update_windows(self):
+        with mock.patch.object(updates, "_is_windows", return_value=True):
+            self.assertTrue(updates.can_update())
+
+    def test_can_update_unsupported_os(self):
+        with mock.patch.object(updates, "_is_windows", return_value=False), \
+                mock.patch.object(updates, "_is_linux", return_value=False):
+            self.assertFalse(updates.can_update())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "sólo Linux")
+    def test_can_update_linux_source_vs_installed(self):
+        # Corriendo directo desde el código del repo (hay pyproject.toml al lado): no se actualiza solo
+        self.assertFalse(updates.is_installed())
+        self.assertFalse(updates.can_update())
+
+        # Simulando una instalación de install.sh (sin pyproject.toml y con .altr-installed en sys.prefix)
         with tempfile.TemporaryDirectory() as d:
-            with mock.patch.object(updates, "_get", return_value=self.GOOD.encode()):
-                path = updates.download_installer(Path(d))
-            self.assertEqual(path.name, "install.ps1")
-            self.assertIn("Install-AltR", path.read_text(encoding="utf-8"))
+            prefix = Path(d) / "venv"
+            pkg_file = prefix / "lib" / "python3.14" / "site-packages" / "altr" / "updates.py"
+            pkg_file.parent.mkdir(parents=True)
+            pkg_file.write_text("", encoding="utf-8")
+            (prefix / ".altr-installed").write_text("repo=FeroxShark/alt-r\n", encoding="utf-8")
+            with mock.patch.object(updates.sys, "prefix", str(prefix)), \
+                    mock.patch.object(updates, "__file__", str(pkg_file)):
+                self.assertTrue(updates.is_installed())
+                self.assertTrue(updates.can_update())
+
+    def test_download_validates_windows(self):
+        with tempfile.TemporaryDirectory() as d:
+            dest = Path(d)
+            with mock.patch.object(updates, "_is_windows", return_value=True):
+                with mock.patch.object(updates, "_get", return_value=self.GOOD_PS1.encode()) as get:
+                    path = updates.download_installer(dest)
+                self.assertEqual(get.call_args.args[0], updates.INSTALL_URL)
+                self.assertEqual(path.name, "install.ps1")
+                self.assertIn("Install-AltR", path.read_text(encoding="utf-8"))
+                with mock.patch.object(updates, "_get", return_value=b"<html>404</html>"):
+                    with self.assertRaises(updates.UpdateError):
+                        updates.download_installer(dest)
+                with mock.patch.object(updates, "_get", side_effect=urllib.error.URLError("x")):
+                    with self.assertRaises(updates.UpdateError):
+                        updates.download_installer(dest)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "sólo Linux")
+    def test_download_validates_linux(self):
+        with tempfile.TemporaryDirectory() as d:
+            dest = Path(d)
+            with mock.patch.object(updates, "_get", return_value=self.GOOD_SH.encode()) as get:
+                path = updates.download_installer(dest)
+            self.assertEqual(get.call_args.args[0], updates.INSTALL_SH_URL)
+            self.assertEqual(path.name, "install.sh")
+            self.assertIn("altr_install_main", path.read_text(encoding="utf-8"))
             with mock.patch.object(updates, "_get", return_value=b"<html>404</html>"):
                 with self.assertRaises(updates.UpdateError):
-                    updates.download_installer(Path(d))
-            with mock.patch.object(updates, "_get", side_effect=urllib.error.URLError("x")):
-                with self.assertRaises(updates.UpdateError):
-                    updates.download_installer(Path(d))
+                    updates.download_installer(dest)
 
-    def test_launch_only_on_windows(self):
-        with mock.patch.object(updates.os, "name", "posix"):
+    def test_launch_unsupported_os(self):
+        with mock.patch.object(updates, "_is_windows", return_value=False), \
+                mock.patch.object(updates, "_is_linux", return_value=False):
             with self.assertRaises(updates.UpdateError):
-                updates.launch_installer(Path("install.ps1"))
+                updates.launch_installer(Path("install.sh"))
 
-    def test_launch_command(self):
-        script = Path("tmp") / "install.ps1"   # antes de parchear os.name: con "nt" Path() ya no se instancia en Linux
-        with mock.patch.object(updates.os, "name", "nt"), \
+    def test_launch_command_windows(self):
+        script = Path("tmp") / "install.ps1"
+        with mock.patch.object(updates, "_is_windows", return_value=True), \
                 mock.patch.object(updates.subprocess, "Popen") as popen:
             updates.launch_installer(script)
         cmd = popen.call_args.args[0]
         self.assertEqual(cmd[0], "powershell.exe")
         self.assertIn("Bypass", cmd)
         self.assertTrue(cmd[-1].endswith("install.ps1"))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "sólo Linux")
+    def test_linux_source_refuses_self_update(self):
+        with mock.patch.object(updates, "is_installed", return_value=False), \
+                mock.patch.object(updates, "_get") as get:
+            with self.assertRaises(updates.UpdateError) as cm:
+                updates.update_now()
+            self.assertIn("código", str(cm.exception))
+            get.assert_not_called()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "sólo Linux")
+    def test_launch_linux_detached_logs_and_notifies_on_failure(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            altr_home = root / "altr_home"
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            notified = root / "notify.txt"
+            notify_sh = fake_bin / "notify-send"
+            notify_sh.write_text(
+                f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "{notified}"\n',
+                encoding="utf-8",
+            )
+            notify_sh.chmod(0o755)
+
+            failing_script = root / "install.sh"
+            failing_script.write_text(
+                '#!/usr/bin/env bash\necho "fallo de prueba en install.sh" >&2\nexit 7\n',
+                encoding="utf-8",
+            )
+            failing_script.chmod(0o755)
+
+            env = dict(os.environ)
+            env["ALTR_HOME"] = str(altr_home)
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(updates, "is_installed", return_value=True):
+                updates.launch_installer(failing_script)
+
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not notified.exists():
+                time.sleep(0.05)
+
+            log_file = altr_home / "update.log"
+            self.assertTrue(log_file.is_file())
+            self.assertIn("fallo de prueba en install.sh", log_file.read_text(encoding="utf-8"))
+            self.assertTrue(notified.is_file(), "debió llamar a notify-send al fallar")
+            ntxt = notified.read_text(encoding="utf-8")
+            self.assertIn("AltR", ntxt)
+            self.assertIn("update.log", ntxt)
 
 
 if __name__ == "__main__":

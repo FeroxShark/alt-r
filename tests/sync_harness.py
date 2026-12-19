@@ -267,9 +267,7 @@ def medir(qapp, hablante: Hablante, texto: str = TEXTO, log=print) -> dict:
         pump(1.8)
     finally:
         reader.stop()
-        ov.timer.stop()
-        if ov.view is not None:
-            ov.view.hide()
+        ov.close()
         tmp.cleanup()
 
     out = {}

@@ -6,8 +6,11 @@ import logging
 import logging.handlers
 import os
 import shutil
+import signal
+import socket
 import sys
 import tempfile
+import threading
 import wave
 from pathlib import Path
 
@@ -129,8 +132,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", metavar="ARCHIVO", help="con --say: guarda el audio en vez de reproducirlo")
     p.add_argument("--list-voices", nargs="?", const="", metavar="PREFIJO",
                    help="lista las voces de Edge (ej. es-AR)")
-    p.add_argument("--install-autostart", action="store_true", help="arrancar con Windows")
-    p.add_argument("--remove-autostart", action="store_true", help="no arrancar con Windows")
+    p.add_argument("--install-autostart", action="store_true", help="arrancar al iniciar sesión")
+    p.add_argument("--remove-autostart", action="store_true", help="no arrancar al iniciar sesión")
     p.add_argument("--no-tray", action="store_true", help="sin ícono de bandeja ni overlay")
     p.add_argument("--demo-overlay", action="store_true",
                    help="abre el overlay con una lectura de mentira, lo prueba y sale (0 = bien)")
@@ -175,13 +178,19 @@ def _run(args, out: _Out) -> int:
             return 1
         return 0
     if args.install_autostart or args.remove_autostart:
-        if os.name != "nt":
-            out("El inicio con Windows sólo existe en Windows.")
-            return 1
-        from . import win
-        win.set_autostart(args.install_autostart)
-        out("AltR arrancará con Windows." if args.install_autostart else "AltR ya no arranca con Windows.")
-        return 0
+        if os.name == "nt":
+            from . import win
+            win.set_autostart(args.install_autostart)
+            out("AltR arrancará con Windows." if args.install_autostart else "AltR ya no arranca con Windows.")
+            return 0
+        if sys.platform.startswith("linux"):
+            from . import linux
+            linux.set_autostart(args.install_autostart)
+            out("AltR arrancará al iniciar sesión." if args.install_autostart
+                else "AltR ya no arranca al iniciar sesión.")
+            return 0
+        out("El inicio automático sólo está soportado en Windows y Linux.")
+        return 1
 
     if args.settings is not None:
         return _run_settings(args, config_path, out)
@@ -213,18 +222,81 @@ def _run(args, out: _Out) -> int:
         from .demo import run_demo
         return run_demo(cfg, screenshot=args.screenshot, say=out)
 
-    if os.name != "nt":
-        out("AltR (atajos y bandeja) sólo funciona en Windows. "
+    if os.name == "nt":
+        from . import win as platform
+    elif sys.platform.startswith("linux"):
+        from . import linux as platform
+        if not platform.on_hyprland():
+            out("AltR en Linux por ahora sólo funciona en Hyprland. "
+                "Acá podés probar con --say, --check, --list-voices y --demo-overlay.")
+            return 1
+    else:
+        out("AltR (atajos y bandeja) sólo funciona en Windows y en Linux con Hyprland. "
             "Acá podés probar con --say, --check, --list-voices y --demo-overlay.")
         return 1
-    from . import win
+
     from .app import App
 
     tray_factory = None
     if not args.no_tray:
         from .ui import UiHost
         tray_factory = UiHost
-    return App(config_path, win, tray_factory=tray_factory).run()
+    app = App(config_path, platform, tray_factory=tray_factory)
+    return _run_resident(app)
+
+
+def _run_resident(app) -> int:
+    if os.name == "nt" or threading.current_thread() is not threading.main_thread():
+        return app.run()
+    prev: dict[int, object] = {}
+    sig_pair: tuple[socket.socket, socket.socket] | None = None
+    prev_wfd: int | None = None
+    try:
+        sig_r, sig_w = socket.socketpair()
+        sig_r.setblocking(False)
+        sig_w.setblocking(False)
+        prev_wfd = signal.set_wakeup_fd(sig_w.fileno(), warn_on_full_buffer=False)
+        sig_pair = (sig_r, sig_w)
+        app._signal_wakeup_fd = sig_r.fileno()
+    except (OSError, ValueError, AttributeError):
+        if sig_pair is not None:
+            for s in sig_pair:
+                s.close()
+            sig_pair = None
+
+    def _on_signal(_s, _f) -> None:
+        if getattr(app, "_signal_handled_by_qt", False):
+            return
+        app.quit()
+
+    for sig in (signal.SIGINT, getattr(signal, "SIGTERM", None)):
+        if sig is None:
+            continue
+        try:
+            prev[sig] = signal.getsignal(sig)
+            signal.signal(sig, _on_signal)
+        except (OSError, ValueError):
+            pass
+    try:
+        return app.run()
+    finally:
+        app._signal_wakeup_fd = None
+        if prev_wfd is not None:
+            try:
+                signal.set_wakeup_fd(prev_wfd)
+            except (OSError, ValueError):
+                pass
+        if sig_pair is not None:
+            for s in sig_pair:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+        for sig, handler in prev.items():
+            try:
+                signal.signal(sig, handler)
+            except (OSError, ValueError):
+                pass
 
 
 def _run_settings(args, config_path: Path, out: _Out) -> int:
@@ -234,8 +306,12 @@ def _run_settings(args, config_path: Path, out: _Out) -> int:
     if os.name == "nt":
         from . import win
         platform = win
+    elif sys.platform.startswith("linux"):
+        from . import linux
+        platform = linux
+    if platform is not None:
         # con un AltR residente la ventana se abre en SU proceso (guarda y recarga ahí mismo)
-        if args.screenshot is None and win.instance_running():
+        if args.screenshot is None and platform.instance_running():
             ensure_config(config_path)
             settings.request_open(args.settings or None)
             return 0

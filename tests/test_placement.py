@@ -30,6 +30,13 @@ class AnchorTests(unittest.TestCase):
         x, y = P.anchor_xy("top-center", work, 704, 300)
         self.assertEqual((x, y), (1920 + (2560 - 704) // 2, 0))
 
+    def test_margins_from_window_are_relative_to_work_area(self):
+        work = Rect(1080, 48, 1920, 1032)   # segundo monitor con barra arriba de 48 px
+        x, y = P.anchor_xy("top-center", work, 704, 214)
+        self.assertEqual(P.margins_from_window(x, y, work), (608, 0))
+        self.assertEqual(P.margins_from_window(1200, 148, work), (120, 100))
+        self.assertEqual(P.margins_from_window(1000, 10, work), (0, 0))
+
 
 class PinTests(unittest.TestCase):
     def test_round_trip(self):

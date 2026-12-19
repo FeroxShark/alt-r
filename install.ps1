@@ -4,7 +4,7 @@
 
 .EXAMPLE
   # Instalar la ultima version y arrancar (sin parametros: sirve con "irm | iex"):
-  irm https://raw.githubusercontent.com/FeroxShark/alt-r-windows/main/install.ps1 | iex
+  irm https://raw.githubusercontent.com/FeroxShark/alt-r/main/install.ps1 | iex
 
 .EXAMPLE
   # Con parametros (desde archivo o con scriptblock):
@@ -39,7 +39,7 @@ function Install-AltR {
         [switch]$FromSource,   # exigir el modo codigo fuente (falla si no esta junto a pyproject.toml)
         [switch]$Uninstall,    # quitar AltR
         [switch]$Purge,        # con -Uninstall: borrar tambien la configuracion
-        [string]$Repo = "FeroxShark/alt-r-windows",
+        [string]$Repo = "FeroxShark/alt-r",
         [string]$Version = "latest",
         [string]$ExePath = "",  # AltR.exe local (en vez de descargarlo)
         [string]$ScriptDir = ""

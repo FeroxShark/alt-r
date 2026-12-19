@@ -1,10 +1,15 @@
 """Overlay y bandeja con Qt. Corren con QT_QPA_PLATFORM=offscreen (se fuerza acá); si PySide6 no
 está instalado se saltean."""
+import gc
 import os
+import sys
 import tempfile
 import time
+import types
 import unittest
+import weakref
 from pathlib import Path
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -49,9 +54,7 @@ class OverlayTests(unittest.TestCase):
     @staticmethod
     def _close(reader, ov):
         reader.stop()
-        ov.timer.stop()
-        if ov.view is not None:
-            ov.view.hide()
+        ov.close()
 
     def test_qml_loads_without_errors(self):
         _, ov = self.make()
@@ -303,6 +306,40 @@ class OverlayTests(unittest.TestCase):
         a = ov.root.property("visPos")
         self.assertTrue(self.pump(lambda: ov.root.property("visPos") > a + 0.5))
 
+    def _loose(self):
+        """Un overlay leyendo, sin los `addCleanup` de `make` (que lo mantendrían vivo)."""
+        cfg = parse_config({"overlay": {}})
+        reader = Reader(cfg, SimBackend(), provider=DemoProvider(40))
+        self.addCleanup(reader.stop)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        ov = ui.OverlayController(reader, cfg.overlay, pos_path=Path(tmp.name) / "pos.json")
+        reader.speak(DEMO_TEXT)
+        self.assertTrue(self.pump(lambda: ov.state().get("phase") == "playing"))
+        return reader, ov
+
+    def test_dropped_overlay_is_freed_without_the_garbage_collector(self):
+        # si dependiera del recolector, éste podría destruir la ventana en medio de un slot de QML
+        gc.collect()
+        gc.disable()
+        self.addCleanup(gc.enable)
+        reader, ov = self._loose()
+        ref = weakref.ref(ov)
+        del ov
+        self.assertIsNone(ref())
+        self.pump(lambda: False, 0.3)   # la lectura sigue y ya no hay ventana a la que avisarle
+
+    def test_close_tears_down_qml_and_stays_closed(self):
+        reader, ov = self._loose()
+        ov.close()
+        ov.close()
+        self.assertFalse(ov.created)
+        self.assertIsNone(ov.view)
+        self.assertFalse(ov.timer.isActive())
+        ov.apply_config(parse_config({"overlay": {"position": "top-left"}}).overlay)
+        self.assertIsNone(ov.view)
+        self.pump(lambda: False, 0.3)
+
     def test_grab_has_pixels(self):
         reader, ov = self.make()
         reader.speak(DEMO_TEXT)
@@ -313,9 +350,136 @@ class OverlayTests(unittest.TestCase):
         self.assertTrue(any(img.pixelColor(x, img.height() // 2).alpha() > 100
                             for x in range(0, img.width(), 8)))
 
+    def test_hyprland_uses_linux_work_area_cursor_and_focused_monitor(self):
+        scr = ui.QGuiApplication.primaryScreen()
+        geo = scr.geometry()
+        bar_h = 48
+        cur = [None]
+
+        fake_linux = types.SimpleNamespace(
+            on_hyprland=lambda: True,
+            focused_monitor=lambda: scr.name(),
+            work_area=lambda name: (geo.x(), geo.y() + bar_h, geo.width(), geo.height() - bar_h)
+            if name == scr.name() else None,
+            cursor_pos=lambda: cur[0],
+        )
+        cfg = parse_config({"overlay": {"monitor": "active"}})
+        reader = Reader(cfg, SimBackend(), provider=DemoProvider(40))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        ov = ui.OverlayController(reader, cfg.overlay, pos_path=Path(tmp.name) / "pos.json",
+                                  linux_mod=fake_linux)
+        self.addCleanup(self._close, reader, ov)
+        reader.speak(DEMO_TEXT)
+        self.assertTrue(self.pump(lambda: ov.state().get("phase") == "playing" and ov.state()["appear"] > 0.99))
+        self.assertEqual(ov.view.y(), geo.y() + bar_h)
+
+        # cursor None no rompe ni salta; luego arrastra con altr.linux.cursor_pos y respeta la barra
+        x0, y0 = ov.view.x(), ov.view.y()
+        cur[0] = (x0 + 100, y0 + 20)
+        ov.bridge.dragStart()
+        cur[0] = None
+        ov.bridge.dragMove()
+        self.assertEqual((ov.view.x(), ov.view.y()), (x0, y0))
+        cur[0] = (x0 + 60, y0 - 200)   # intenta subir sobre la barra -> queda en geo.y() + bar_h
+        ov.bridge.dragMove()
+        self.assertEqual((ov.view.x(), ov.view.y()), (x0 - 40, geo.y() + bar_h))
+        ov.bridge.dragEnd()
+        self.assertIn(scr.name(), ov.pins.data)
+        ov.bridge.resetPos()
+        self.assertEqual((ov.view.x(), ov.view.y()), (x0, y0))
+
+    def test_hyprland_drag_caches_work_area_and_coalesces_moves(self):
+        scr = ui.QGuiApplication.primaryScreen()
+        geo = scr.geometry()
+        cur = [(geo.x() + 100, geo.y() + 20)]
+        counts = {"work": 0, "cursor": 0}
+
+        def get_work(name):
+            counts["work"] += 1
+            return (geo.x(), geo.y(), geo.width(), geo.height())
+
+        def get_cursor():
+            counts["cursor"] += 1
+            return cur[0]
+
+        fake_linux = types.SimpleNamespace(
+            on_hyprland=lambda: True,
+            focused_monitor=lambda: scr.name(),
+            work_area=get_work,
+            cursor_pos=get_cursor,
+        )
+        cfg = parse_config({"overlay": {"monitor": "active"}})
+        reader = Reader(cfg, SimBackend(), provider=DemoProvider(40))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        ov = ui.OverlayController(reader, cfg.overlay, pos_path=Path(tmp.name) / "pos.json",
+                                  linux_mod=fake_linux)
+        self.addCleanup(self._close, reader, ov)
+        reader.speak(DEMO_TEXT)
+        self.assertTrue(self.pump(lambda: ov.state().get("phase") == "playing" and ov.state()["appear"] > 0.99))
+
+        x0, y0 = ov.view.x(), ov.view.y()
+        counts["work"] = counts["cursor"] = 0
+        cur[0] = (x0 + 100, y0 + 20)
+        ov.bridge.dragStart()
+        self.assertEqual(counts["work"], 1)
+
+        # 20 movimientos seguidos en el mismo cuadro: work_area no se vuelve a consultar y cursor_pos se agrupa
+        for i in range(1, 21):
+            cur[0] = (x0 + 100 + i * 2, y0 + 20 + i * 3)
+            ov.bridge.dragMove()
+        self.assertEqual(counts["work"], 1)
+        self.assertLessEqual(counts["cursor"], 3)
+
+        # Al soltar (o en el próximo cuadro) aterriza en la última posición exacta
+        ov.bridge.dragEnd()
+        self.assertEqual(counts["work"], 1)
+        self.assertEqual((ov.view.x(), ov.view.y()), (x0 + 40, y0 + 60))
+
+    def test_layer_shell_missing_falls_back_to_qquickview(self):
+        fake_linux = types.SimpleNamespace(
+            on_hyprland=lambda: True,
+            focused_monitor=lambda: None,
+            work_area=lambda _name: None,
+            cursor_pos=lambda: None,
+        )
+        cfg = parse_config({})
+        reader = Reader(cfg, SimBackend(), provider=DemoProvider(40))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with mock.patch.object(ui.OverlayController, "_wants_layer_shell", return_value=True), \
+             mock.patch.object(ui.OverlayController, "_create_layer", return_value=False):
+            ov = ui.OverlayController(reader, cfg.overlay, pos_path=Path(tmp.name) / "pos.json",
+                                      linux_mod=fake_linux)
+        self.addCleanup(self._close, reader, ov)
+        self.assertTrue(ov.created)
+        self.assertFalse(ov.using_layer_shell)
+        self.assertEqual(ov.error, "")
+
+    def test_layer_mode_applies_margins_relative_to_work_area(self):
+        reader, ov = self.make()
+        work = ui.placement.Rect(1080, 48, 1920, 1032)
+        ov._layer = True
+        ov._move_to(1688, 148, work)
+        self.assertEqual(ov._win_pos(), (1688, 148))
+        self.assertEqual(ov.view.property("marginLeft"), 608)
+        self.assertEqual(ov.view.property("marginTop"), 100)
+        ov._layer = False
+
 
 @unittest.skipUnless(HAVE_QT, "PySide6 no está instalado")
 class HostTests(unittest.TestCase):
+    @unittest.skipIf(sys.version_info >= (3, 12), "desde Python 3.12 None no cuenta referencias")
+    def test_pyside_does_not_lose_references_to_none(self):
+        # PySide6 6.12.0 con Python 3.11 resta una por cada método void hasta abortar el proceso
+        # ("deallocating None"): pyproject.toml excluye esa combinación
+        timer = ui.QTimer()
+        before = sys.getrefcount(None)
+        for _ in range(50):
+            timer.setInterval(5)
+        self.assertGreater(sys.getrefcount(None), before - 25)
+
     def test_icon_draws_both_states(self):
         ui.ensure_qapp()
         for s in (False, True):
@@ -327,18 +491,78 @@ class HostTests(unittest.TestCase):
         from tests.test_app import FakePlatform
 
         with tempfile.TemporaryDirectory() as d:
-            app = App(Path(d) / "config.toml", FakePlatform(), backend=FakeBackend())
+            plat = FakePlatform()
+            plat.autostart_enabled = lambda: False
+            plat.set_autostart = lambda _v: None
+            app = App(Path(d) / "config.toml", plat, backend=FakeBackend())
             host = ui.UiHost(app)
             labels = [a.text() for a in host.menu.actions() if a.text()]
             for want in ("Detener lectura", "Leer el portapapeles", "Configuración…",
                          "Recargar configuración", "Salir"):
                 self.assertIn(want, labels)
+            expected_auto = "Iniciar con Windows" if os.name == "nt" else "Iniciar con la sesión"
+            self.assertIn(expected_auto, labels)
             host.set_speaking(True)
-            host.notify("hola")
-            host.apply_config(app.cfg)
-            ui.ensure_qapp().processEvents()
+            with mock.patch.object(ui, "_notify_send") as nsend:
+                host.notify("hola")
+                host.apply_config(app.cfg)
+                ui.ensure_qapp().processEvents()
             host.stop()
             host.run()   # el quit ya está encolado: vuelve enseguida
+            host.overlay.timer.stop()
+
+    @unittest.skipUnless(os.name != "nt", "respaldo notify-send sólo en Linux")
+    def test_notify_and_update_fallback_to_notify_send_without_tray(self):
+        from altr.app import App
+        from tests.test_app import FakePlatform
+
+        with tempfile.TemporaryDirectory() as d:
+            app = App(Path(d) / "config.toml", FakePlatform(), backend=FakeBackend())
+            host = ui.UiHost(app)
+            with mock.patch.object(ui.QSystemTrayIcon, "isSystemTrayAvailable", return_value=False), \
+                 mock.patch.object(host.tray, "showMessage") as show_msg, \
+                 mock.patch.object(ui.shutil, "which", return_value="/usr/bin/notify-send"), \
+                 mock.patch.object(ui.subprocess, "Popen") as popen:
+                host.notify("el atajo ya lo usa otro")
+                ui.ensure_qapp().processEvents()
+                show_msg.assert_not_called()
+                popen.assert_called_once()
+                cmd = popen.call_args.args[0]
+                self.assertEqual(cmd, ["/usr/bin/notify-send", "-a", "AltR", "-i", "altr",
+                                       "-t", "6000", "--", "AltR", "el atajo ya lo usa otro"])
+
+                popen.reset_mock()
+                host._notify_update("0.6.0")
+                show_msg.assert_not_called()
+                popen.assert_called_once()
+                ucmd = popen.call_args.args[0]
+                self.assertEqual(ucmd[:8], ["/usr/bin/notify-send", "-a", "AltR", "-i", "altr",
+                                            "-t", "8000", "--"])
+                self.assertEqual(ucmd[8], "AltR")
+                self.assertIn("0.6.0", ucmd[9])
+
+            # Sin notify-send instalado no falla ni bloquea
+            with mock.patch.object(ui.QSystemTrayIcon, "isSystemTrayAvailable", return_value=False), \
+                 mock.patch.object(host.tray, "showMessage") as show_msg, \
+                 mock.patch.object(ui.shutil, "which", return_value=None), \
+                 mock.patch.object(ui.subprocess, "Popen") as popen:
+                host.notify("sin binario")
+                host._notify_update("0.6.0")
+                ui.ensure_qapp().processEvents()
+                show_msg.assert_not_called()
+                popen.assert_not_called()
+
+            # Con bandeja disponible usa showMessage y no notify-send
+            with mock.patch.object(ui.QSystemTrayIcon, "isSystemTrayAvailable", return_value=True), \
+                 mock.patch.object(host.tray, "showMessage") as show_msg, \
+                 mock.patch.object(ui.subprocess, "Popen") as popen:
+                host.notify("con bandeja")
+                ui.ensure_qapp().processEvents()
+                show_msg.assert_called_once()
+                popen.assert_not_called()
+
+            host.stop()
+            host.run()
             host.overlay.timer.stop()
 
 

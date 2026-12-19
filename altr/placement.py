@@ -2,11 +2,12 @@
 
 Port de lo que el overlay de Linux (tts-status/shell.qml) ganó el 2026-11-16:
 - por defecto arriba, centrada, DEBAJO de la barra de tareas si ésta está arriba: se parte del área
-  de trabajo del monitor (en Windows es SPI_GETWORKAREA; Qt la da como `availableGeometry()`);
+  de trabajo del monitor (en Windows es SPI_GETWORKAREA / Qt `availableGeometry()`; en Hyprland sale
+  de `altr.linux.work_area` y la posición se aplica como márgenes de layer-shell);
 - se arrastra (manija o cuerpo, con umbral) y la posición queda por monitor;
 - doble clic en la manija vuelve al lugar por defecto.
 
-Todo son rectángulos (x, y, ancho, alto) en píxeles de pantalla. La posición guardada son
+Todo son rectángulos (x, y, ancho, alto) en píxeles lógicos de pantalla. La posición guardada son
 fracciones de la pantalla ENTERA (centro horizontal / arriba de la ventana), igual que el `pos.json`
 de Linux: sobrevive a un cambio de resolución.
 """
@@ -49,6 +50,12 @@ def clamp_window(x: float, y: float, w: int, h: int, work: Rect) -> tuple[int, i
     """Deja la ventana (w x h) entera dentro del área de trabajo."""
     return (round(clamp(x, work.x, work.x + work.w - w)),
             round(clamp(y, work.y, work.y + work.h - h)))
+
+
+def margins_from_window(x: int, y: int, work: Rect) -> tuple[int, int]:
+    """Posición global de la ventana -> márgenes (izquierda, arriba) para layer-shell con
+    exclusionZone 0 (el compositor ya desplaza el origen al área de trabajo)."""
+    return max(0, x - work.x), max(0, y - work.y)
 
 
 def anchor_xy(position: str, work: Rect, w: int, h: int) -> tuple[int, int]:

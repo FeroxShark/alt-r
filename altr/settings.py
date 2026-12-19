@@ -16,10 +16,11 @@ import os
 import re
 import threading
 import tomllib
+import weakref
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QObject, Property, QTimer, QUrl, Qt, Signal, Slot
+from PySide6.QtCore import QObject, Property, QSize, QTimer, QUrl, Qt, Signal, Slot
 from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication, QSurfaceFormat
 from PySide6.QtQuick import QQuickView
 
@@ -42,7 +43,7 @@ FIELDS = (
     "edge.voice", "openai.base_url", "openai.model", "openai.voice", "openai.api_key_env",
     "openai.instructions", "openai.response_format", "command.voice",
 )
-AUTOSTART = "app.autostart"   # no vive en el config.toml: es la clave Run del registro
+AUTOSTART = "app.autostart"   # no vive en el config.toml: lo maneja la plataforma (registro en Windows, sesión en Linux)
 
 _FLOATS = {"overlay.opacity": 3, "tts.speed": 2}
 _INTS = {"overlay.font_size", "tts.volume"}
@@ -134,6 +135,7 @@ class SettingsController(QObject):
     updateChanged = Signal()
     _voicesReady = Signal(object, str)
     _testDone = Signal(str)
+    _keyReady = Signal(int, bool, bool)
     _updateResult = Signal(object, str)
     _installResult = Signal(str)
 
@@ -143,10 +145,12 @@ class SettingsController(QObject):
                  backend_factory: Callable[[], object] | None = None,
                  on_capture: Callable[[bool], None] | None = None,
                  update_checker: Callable[[], dict] | None = None,
-                 update_installer: Callable[[], None] | None = None):
+                 update_installer: Callable[[], None] | None = None,
+                 is_windows: bool | None = None):
         super().__init__()
         self.config_path = Path(config_path)
-        self.window = None                 # lo pone SettingsWindow (mover, minimizar, cerrar)
+        self._window = None                # weakref a SettingsWindow.view (mover, minimizar, cerrar)
+        self._is_windows = (os.name == "nt") if is_windows is None else bool(is_windows)
         self._on_saved = on_saved
         self._platform = platform
         self._stop_reading = stop_reading
@@ -174,8 +178,12 @@ class SettingsController(QObject):
         self._test_msg = ""
         self._test_reader = None
         self._key_stored = False
+        self._key_available = False
+        self._key_checking = False
+        self._key_gen = 0
         self._voicesReady.connect(self._on_voices)
         self._testDone.connect(self._on_test_done)
+        self._keyReady.connect(self._on_key_ready)
         self._updateResult.connect(self._on_update_result)
         self._installResult.connect(self._on_install_result)
         self.reload_from_disk()
@@ -183,6 +191,14 @@ class SettingsController(QObject):
         if known:   # el chequeo silencioso de al arrancar ya la vio
             self._update_state, self._update_latest = "available", known
             self._update_url = updates.RELEASES_URL
+
+    @property
+    def window(self):
+        return self._window() if self._window is not None else None
+
+    @window.setter
+    def window(self, win) -> None:
+        self._window = weakref.ref(win) if win is not None else None
 
     # ------------------------------------------------------------ lectura del config
     def _read_raw(self) -> dict:
@@ -205,7 +221,12 @@ class SettingsController(QObject):
         vals[AUTOSTART] = self._autostart_now()
         self._base = dict(vals)
         self._values = dict(vals)
-        self._key_stored = bool(secrets.get_api_key())
+        if self._is_windows:
+            self._key_checking = False
+            self._key_available = secrets.available()
+            self._key_stored = bool(secrets.get_api_key())
+        else:
+            self._refresh_key_async()
         self._error = self._error_key = ""
         self._status = ""
         for sig in (self.valuesChanged, self.dirtyChanged, self.errorChanged, self.statusChanged,
@@ -236,6 +257,7 @@ class SettingsController(QObject):
     status = Property(str, lambda self: self._status, notify=statusChanged)
     configPath = Property(str, lambda self: str(self.config_path), constant=True)
     version = Property(str, lambda self: __version__, constant=True)
+    isWindows = Property(bool, lambda self: self._is_windows, constant=True)
     canAutostart = Property(bool, lambda self: self._base.get(AUTOSTART) is not None, notify=valuesChanged)
     voicesState = Property(str, lambda self: self._voices_state, notify=voicesChanged)
     voices = Property("QVariantList", lambda self: list(self._voices), notify=voicesChanged)
@@ -243,12 +265,13 @@ class SettingsController(QObject):
     testing = Property(bool, lambda self: self._testing, notify=testChanged)
     testMessage = Property(str, lambda self: self._test_msg, notify=testChanged)
     keyStored = Property(bool, lambda self: self._key_stored, notify=keyChanged)
-    keyAvailable = Property(bool, lambda self: secrets.available(), constant=True)
+    keyAvailable = Property(bool, lambda self: self._key_available, notify=keyChanged)
+    keyChecking = Property(bool, lambda self: self._key_checking, notify=keyChanged)
     updateState = Property(str, lambda self: self._update_state, notify=updateChanged)
     updateMessage = Property(str, lambda self: self._update_msg, notify=updateChanged)
     latestVersion = Property(str, lambda self: self._update_latest, notify=updateChanged)
     releaseUrl = Property(str, lambda self: self._update_url or updates.RELEASES_URL, notify=updateChanged)
-    canUpdate = Property(bool, lambda self: self._update_installer is not None or os.name == "nt",
+    canUpdate = Property(bool, lambda self: self._update_installer is not None or updates.can_update(),
                          constant=True)
     positions = Property("QVariantList", lambda self: list(OVERLAY_POSITIONS), constant=True)
 
@@ -256,7 +279,8 @@ class SettingsController(QObject):
     def monitorOptions(self):
         n = max(1, len(QGuiApplication.screens()))
         cur = str(self._values.get("overlay.monitor", "active"))
-        opts = [{"v": "active", "t": "El del mouse"}, {"v": "primary", "t": "El principal"}]
+        active_label = "El del mouse" if self._is_windows else "El enfocado"
+        opts = [{"v": "active", "t": active_label}, {"v": "primary", "t": "El principal"}]
         nums = list(range(1, n + 1))
         if cur.isdigit() and int(cur) not in nums:
             nums.append(int(cur))
@@ -334,8 +358,9 @@ class SettingsController(QObject):
             try:
                 self._platform.set_autostart(bool(self._values[AUTOSTART]))
             except Exception as e:
-                log.exception("no pude cambiar el inicio con Windows")
-                self._set_error(f"No pude cambiar el inicio con Windows: {e}")
+                what = "el inicio con Windows" if self._is_windows else "el inicio con la sesión"
+                log.exception("no pude cambiar %s", what)
+                self._set_error(f"No pude cambiar {what}: {e}")
                 return False
         if self._on_saved and (changed or auto_changed):
             try:
@@ -435,7 +460,7 @@ class SettingsController(QObject):
             return {"state": "free", "msg": "Libre."}
         if free is False:
             hint = (" Es el de la NVIDIA App: apagalo en sus ajustes o elegí otro."
-                    if text == "alt+r" else " Probá con otro.")
+                    if self._is_windows and text == "alt+r" else " Probá con otro.")
             return {"state": "taken", "msg": "Otro programa ya usa este atajo." + hint}
         return {"state": "unknown", "msg": ""}
 
@@ -525,6 +550,37 @@ class SettingsController(QObject):
         self._set_test(False, err)
 
     # ------------------------------------------------------------ clave de la API
+    def _refresh_key_async(self) -> None:
+        if self._key_checking:
+            return
+        self._key_gen += 1
+        gen = self._key_gen
+        self._key_checking = True
+        ref = weakref.ref(self)
+
+        def work():
+            try:
+                avail, stored = secrets.probe()
+            except Exception:
+                avail, stored = False, False
+            ctl = ref()
+            if ctl is None:
+                return
+            try:
+                ctl._keyReady.emit(gen, avail, stored)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=work, name="altr-keyring", daemon=True).start()
+
+    def _on_key_ready(self, gen: int, available: bool, stored: bool) -> None:
+        if gen != self._key_gen:
+            return
+        self._key_checking = False
+        self._key_available = available
+        self._key_stored = stored
+        self.keyChanged.emit()
+
     @Slot(str)
     def saveApiKey(self, key: str) -> None:
         if not key.strip():
@@ -534,8 +590,12 @@ class SettingsController(QObject):
         except secrets.SecretsError as e:
             self._set_error(str(e))
             return
+        self._key_gen += 1
+        self._key_checking = False
+        self._key_available = True
         self._key_stored = True
-        self._status = "Clave guardada en el Administrador de credenciales."
+        where = "el Administrador de credenciales" if self._is_windows else "el llavero del sistema"
+        self._status = f"Clave guardada en {where}."
         self.keyChanged.emit()
         self.statusChanged.emit()
 
@@ -546,6 +606,8 @@ class SettingsController(QObject):
         except secrets.SecretsError as e:
             self._set_error(str(e))
             return
+        self._key_gen += 1
+        self._key_checking = False
         self._key_stored = False
         self._status = "Clave borrada."
         self.keyChanged.emit()
@@ -644,28 +706,59 @@ class SettingsController(QObject):
 
 
 class SettingsWindow:
-    """La ventana. Sin marco y con fondo transparente: el vidrio, el contorno y la sombra los
-    dibuja Settings.qml (mismo lenguaje visual que el overlay)."""
+    """La ventana. En Windows sin marco y transparente (el vidrio, el contorno y la sombra los
+    dibuja Settings.qml). En Linux llena su superficie con fondo opaco para que el compositor
+    aplique la decoración del usuario."""
 
     def __init__(self, config_path: Path, **kw):
-        self.ctl = SettingsController(config_path, **kw)
+        self.view: QQuickView | None = None
+        self.root = None
         self.error = ""
+        self._closed = False
+        self.ctl = SettingsController(config_path, **kw)
         view = QQuickView()
         view.setFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
         fmt = QSurfaceFormat()
-        fmt.setAlphaBufferSize(8)
+        fmt.setAlphaBufferSize(8 if self.ctl.isWindows else 0)
         view.setFormat(fmt)
-        view.setColor(QColor(0, 0, 0, 0))
+        view.setColor(QColor(0, 0, 0, 0) if self.ctl.isWindows else QColor("#0e0c12"))
         view.setResizeMode(QQuickView.ResizeMode.SizeViewToRootObject)
         view.setTitle("AltR - Configuración")
         view.rootContext().setContextProperty("ctl", self.ctl)
         view.setSource(QUrl.fromLocalFile(str(QML_FILE)))
-        self.view, self.root = view, view.rootObject()
-        if view.status() != QQuickView.Status.Ready or self.root is None:
+        if view.status() != QQuickView.Status.Ready or view.rootObject() is None:
             self.error = "; ".join(e.toString() for e in view.errors()) or "no cargó Settings.qml"
             log.error("la ventana de configuración no cargó: %s", self.error)
-            self.root = None
+            view.setSource(QUrl())
+            view.deleteLater()
+            return
+        self.ctl.setParent(view)   # QML lo usa hasta el final: que muera después que el QML de la ventana
+        self.view, self.root = view, view.rootObject()
+        if os.name != "nt":
+            # En Hyprland (y otros compositores en mosaico), min == max hace que la ventana
+            # flote centrada con su tamaño real sin tocar la configuración del usuario.
+            w, h = int(self.root.property("width")), int(self.root.property("height"))
+            if w > 0 and h > 0:
+                fixed = QSize(w, h)
+                view.setMinimumSize(fixed)
+                view.setMaximumSize(fixed)
         self.ctl.window = view
+
+    def close(self) -> None:
+        """Desarma la ventana en orden: primero el QML (bindings que usan `ctl`), después la ventana.
+        Se puede llamar más de una vez; una ventana cerrada no vuelve a abrirse."""
+        if self._closed:
+            return
+        self._closed = True
+        self.ctl._key_gen += 1
+        self.ctl.stopTest()
+        self.ctl.setCapturing(False)
+        self.ctl.window = None
+        view, self.view, self.root = self.view, None, None
+        if view is not None:
+            view.hide()
+            view.setSource(QUrl())
+            self.ctl.setParent(None)
 
     @property
     def created(self) -> bool:
@@ -676,7 +769,7 @@ class SettingsWindow:
             self.root.setProperty("seccion", section)
 
     def show(self, section: str | None = None) -> None:
-        if self.root is None:
+        if self._closed or self.root is None or self.view is None:
             return
         if section:
             self.select(section)
@@ -693,7 +786,7 @@ class SettingsWindow:
         self.ctl.loadVoices()
 
     def grab(self):
-        return self.view.grabWindow()
+        return self.view.grabWindow() if self.view is not None else None
 
 
 def run_settings(config_path: Path, *, screenshot: str | None = None, section: str | None = None,
@@ -707,48 +800,50 @@ def run_settings(config_path: Path, *, screenshot: str | None = None, section: s
     qapp = ensure_qapp()
     check = screenshot is not None
     win = SettingsWindow(config_path, platform=platform, demo=check)
-    if not win.created:
-        say(f"La ventana de configuración no cargó: {win.error}")
-        return 1
-    if not check:
-        win.view.visibleChanged.connect(lambda vis: None if vis else qapp.quit())
-        win.show(section)
-        qapp.exec()
+    try:
+        if not win.created:
+            say(f"La ventana de configuración no cargó: {win.error}")
+            return 1
+        if not check:
+            win.view.visibleChanged.connect(lambda vis: None if vis else qapp.quit())
+            win.show(section)
+            qapp.exec()
+            return 0
+
+        problems: list[str] = []
+
+        def ok(label: str, cond: bool) -> None:
+            say(("ok   " if cond else "FALLA ") + label)
+            if not cond:
+                problems.append(label)
+
+        def pump(secs: float) -> None:
+            end = time.monotonic() + secs
+            while time.monotonic() < end:
+                qapp.processEvents()
+                time.sleep(0.01)
+
+        win.select(section or SECTIONS[0])
+        win.view.show()
+        win.ctl.loadVoices()
+        pump(0.6)
+        cfg = load_config(config_path)
+        ok("el formulario muestra el atajo del config",
+           win.ctl.get("general.hotkey") == cfg.general.hotkey)
+        ok("la ventana se dibuja", bool(win.root.property("ready")))
+        img = win.grab()
+        solid = 0
+        if img is not None and not img.isNull():
+            step = max(1, img.width() // 64)
+            solid = sum(1 for x in range(0, img.width(), step) for y in range(0, img.height(), step)
+                        if img.pixelColor(x, y).alpha() > 40)
+            img.save(screenshot)
+            say(f"captura guardada en {screenshot}")
+        ok("la captura tiene píxeles", solid > 20)
+        if problems:
+            say("Configuración con fallas: " + "; ".join(problems))
+            return 1
+        say("Configuración OK")
         return 0
-
-    problems: list[str] = []
-
-    def ok(label: str, cond: bool) -> None:
-        say(("ok   " if cond else "FALLA ") + label)
-        if not cond:
-            problems.append(label)
-
-    def pump(secs: float) -> None:
-        end = time.monotonic() + secs
-        while time.monotonic() < end:
-            qapp.processEvents()
-            time.sleep(0.01)
-
-    win.select(section or SECTIONS[0])
-    win.view.show()
-    win.ctl.loadVoices()
-    pump(0.6)
-    cfg = load_config(config_path)
-    ok("el formulario muestra el atajo del config",
-       win.ctl.get("general.hotkey") == cfg.general.hotkey)
-    ok("la ventana se dibuja", bool(win.root.property("ready")))
-    img = win.grab()
-    solid = 0
-    if img is not None and not img.isNull():
-        step = max(1, img.width() // 64)
-        solid = sum(1 for x in range(0, img.width(), step) for y in range(0, img.height(), step)
-                    if img.pixelColor(x, y).alpha() > 40)
-        img.save(screenshot)
-        say(f"captura guardada en {screenshot}")
-    ok("la captura tiene píxeles", solid > 20)
-    win.view.hide()
-    if problems:
-        say("Configuración con fallas: " + "; ".join(problems))
-        return 1
-    say("Configuración OK")
-    return 0
+    finally:
+        win.close()

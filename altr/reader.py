@@ -237,13 +237,21 @@ class Reader:
                         session.cur = min(i, len(session.paths))
                     session.cond.notify_all()
         finally:
-            session.cancel.set()
+            close_backend = getattr(self.backend, "close", None)
+            if callable(close_backend):
+                try:
+                    close_backend(owner=session.cancel)
+                except TypeError:
+                    close_backend()
+                except Exception:
+                    log.debug("no pude cerrar el backend de audio", exc_info=True)
             session.finished = True
-            shutil.rmtree(tmp, ignore_errors=True)
             with self._lock:
                 if self._session is session or self._session is None:
-                    self._session = None
                     self.on_state(False)
+                    self._session = None
+                session.cancel.set()
+            shutil.rmtree(tmp, ignore_errors=True)
 
     # ----------------------------------------------- control desde la interfaz
     def _live(self) -> _Session | None:

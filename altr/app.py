@@ -32,6 +32,7 @@ class App:
         self.reader = Reader(self.cfg, backend or default_backend(),
                              on_error=self.notify, on_state=self._on_state)
         self.hotkeys = None
+        self._notice_timer: threading.Timer | None = None
 
     # ------------------------------------------------------------ config
     def _load_or_default(self, first: bool = False) -> Config:
@@ -133,6 +134,8 @@ class App:
 
     def quit(self) -> None:
         self._quit.set()
+        if self._notice_timer is not None:
+            self._notice_timer.cancel()
         self.reader.stop()
         if self.tray:
             self.tray.stop()
@@ -149,8 +152,12 @@ class App:
         self.hotkeys.start(self._bindings())
         err = self._pending_error
         if self.tray:
-            threading.Timer(1.0, self._startup_notice, args=(err,)).start()
+            t = threading.Timer(1.0, self._startup_notice, args=(err,))
+            t.daemon = True
+            self._notice_timer = t
+            t.start()
             self.tray.run()  # bloquea hasta quit()
+            t.cancel()
         else:
             self._quit.wait()
         self.hotkeys.stop()

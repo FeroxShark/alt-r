@@ -5,13 +5,15 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "altr"
 dynamic = ["version"]
-description = "Lee en voz alta el texto seleccionado con un atajo global (Ctrl+Alt+R). Windows."
+description = "Lee en voz alta el texto seleccionado con un atajo global (Ctrl+Alt+R). Windows y Linux (Hyprland)."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 dependencies = [
     "edge-tts>=7.0",
-    "PySide6-Essentials>=6.6",
+    # 6.12.0 con Python 3.11 resta una referencia a None por cada método void y aborta el proceso
+    "PySide6-Essentials>=6.6,!=6.12.0; python_version < '3.12'",
+    "PySide6-Essentials>=6.6; python_version >= '3.12'",
     "tomlkit>=0.12",
     "keyring>=24",
 ]

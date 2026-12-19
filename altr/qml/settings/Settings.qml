@@ -16,7 +16,9 @@ Item {
     property bool ready: false
 
     // ---- geometría ----
-    readonly property int m: 24                    // margen para la sombra
+    readonly property bool esWin: ctl.isWindows
+    readonly property string llavero: esWin ? "el Administrador de credenciales de Windows" : "el llavero del sistema"
+    readonly property int m: esWin ? 24 : 0        // margen para la sombra (sólo Windows)
     readonly property int winW: 832
     readonly property int winH: 608
     readonly property int sideW: 196
@@ -56,6 +58,7 @@ Item {
         for (let i = 0; i < secciones.length; i++) if (secciones[i].id === seccion) return secciones[i]
         return secciones[0]
     }
+
     function val(k) { return ctl.values[k] }
     function provider() { return String(ctl.values["tts.provider"]) }
 
@@ -620,9 +623,9 @@ Item {
         IN: "India", IE: "Irlanda", NZ: "Nueva Zelanda", ZA: "Sudáfrica", CH: "Suiza", AT: "Austria" })
 
     // =============================================================== ventana
-    // sombra suave (capas sin blur: los efectos de Qt no van en el .exe)
+    // sombra suave (capas sin blur: los efectos de Qt no van en el .exe; en Linux la dibuja el compositor)
     Repeater {
-        model: 7
+        model: root.esWin ? 7 : 0
         delegate: Rectangle {
             required property int index
             anchors.fill: glass
@@ -637,11 +640,12 @@ Item {
     Rectangle {
         id: glass
         x: root.m; y: root.m; width: root.winW; height: root.winH
-        radius: 28
-        color: "#ec0e0c12"
-        border.width: 1; border.color: "#4dd5eadc"
+        radius: root.esWin ? 28 : 0
+        color: root.esWin ? "#ec0e0c12" : "#0e0c12"
+        border.width: root.esWin ? 1 : 0; border.color: "#4dd5eadc"
         Rectangle {
-            anchors.fill: parent; anchors.margins: 1; radius: parent.radius - 1
+            anchors.fill: parent; anchors.margins: root.esWin ? 1 : 0
+            radius: root.esWin ? parent.radius - 1 : 0
             gradient: Gradient {
                 GradientStop { position: 0.0; color: "#12f4f5f7" }
                 GradientStop { position: 0.4; color: "#00f4f5f7" }
@@ -781,15 +785,16 @@ Item {
                             }
                         }
                         Note {
-                            text: "Apretá «Cambiar» y después las teclas (con Ctrl, Alt, Shift o Win); Esc cancela. "
-                                + "Alt+R solo suele estar tomado por la NVIDIA App."
+                            text: "Apretá «Cambiar» y después las teclas (con Ctrl, Alt, Shift o Win); Esc cancela."
+                                + (root.esWin ? " Alt+R solo suele estar tomado por la NVIDIA App." : "")
                         }
                         Card {
                             title: "Captura del texto"
                             SRow { label: "Leer el portapapeles si no hay nada seleccionado"
                                 toggleKey: "general.clipboard_fallback"
                                 Toggle { key: "general.clipboard_fallback" } }
-                            SRow { label: "Devolver el portapapeles como estaba"
+                            SRow { visible: root.esWin
+                                label: "Devolver el portapapeles como estaba"
                                 hint: "AltR copia la selección con Ctrl+C; después te lo deja como antes (sólo texto)."
                                 toggleKey: "general.restore_clipboard"
                                 Toggle { key: "general.restore_clipboard" } }
@@ -1009,16 +1014,21 @@ Item {
                         Card {
                             title: "Clave de la API"
                             SRow {
-                                stacked: true
-                                label: ctl.keyStored ? "Hay una clave guardada" : "Todavía no guardaste una clave"
-                                hint: !ctl.keyAvailable
-                                    ? "Este sistema no tiene Administrador de credenciales: usá la variable de entorno de abajo."
-                                    : (ctl.keyStored ? "Está en el Administrador de credenciales de Windows, cifrada con tu cuenta. No se escribe en el config.toml."
-                                                     : "Se guarda en el Administrador de credenciales de Windows, nunca en el config.toml.")
-                                hintColor: ctl.keyStored ? root.okc : root.txtMut
+                                stacked: !ctl.keyChecking && ctl.keyAvailable
+                                label: ctl.keyChecking ? "Consultando el llavero…"
+                                     : (ctl.keyStored ? "Hay una clave guardada" : "Todavía no guardaste una clave")
+                                hint: ctl.keyChecking
+                                    ? "Buscando si hay una clave guardada en " + root.llavero + "."
+                                    : (!ctl.keyAvailable
+                                        ? "Este sistema no tiene " + (root.esWin ? "Administrador de credenciales" : "llavero del sistema") + ": usá la variable de entorno de abajo."
+                                        : (ctl.keyStored ? "Está en " + root.llavero + ", cifrada con tu cuenta. No se escribe en el config.toml."
+                                                         : "Se guarda en " + root.llavero + ", nunca en el config.toml."))
+                                hintColor: !ctl.keyChecking && ctl.keyStored ? root.okc : root.txtMut
                                 Row {
                                     spacing: 8
-                                    visible: ctl.keyAvailable
+                                    visible: !ctl.keyChecking && ctl.keyAvailable
+                                    width: visible ? implicitWidth : 0
+                                    height: visible ? implicitHeight : 0
                                     Field { id: keyField; width: 300; password: true; placeholder: "sk-…"
                                         onSubmitted: (t) => { ctl.saveApiKey(t); keyField.clear() } }
                                     Btn { label: "Guardar clave"; primary: true; enabled: keyField.text.trim() !== ""
@@ -1088,8 +1098,8 @@ Item {
                         visible: root.seccion === "general"
                         Card {
                             title: "Inicio y avisos"
-                            SRow { label: "Iniciar AltR con Windows"
-                                hint: ctl.canAutostart ? "" : "Sólo disponible en Windows."
+                            SRow { label: root.esWin ? "Iniciar AltR con Windows" : "Iniciar AltR con la sesión"
+                                hint: ctl.canAutostart ? "" : (root.esWin ? "Sólo disponible en Windows." : "No disponible en este sistema.")
                                 enabled: ctl.canAutostart
                                 toggleKey: ctl.canAutostart ? "app.autostart" : ""
                                 Toggle { key: "app.autostart"; enabled: ctl.canAutostart } }
@@ -1135,8 +1145,9 @@ Item {
                             }
                         }
                         Note {
-                            text: "Todo lo que no está en esta ventana (programas donde no se manda Ctrl+C, límite de caracteres, "
-                                + "pronunciación, tono) se edita en el config.toml; al guardar acá se conservan sus comentarios."
+                            text: "Todo lo que no está en esta ventana ("
+                                + (root.esWin ? "programas donde no se manda Ctrl+C, " : "")
+                                + "límite de caracteres, pronunciación, tono) se edita en el config.toml; al guardar acá se conservan sus comentarios."
                         }
                     }
                 }
