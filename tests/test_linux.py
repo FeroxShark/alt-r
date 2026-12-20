@@ -485,6 +485,7 @@ class HyprlandQueryTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"HYPRLAND_INSTANCE_SIGNATURE": ""}):
             self.assertFalse(linux.on_hyprland())
 
+    @unittest.skipUnless(os.name == "posix", "usa un hyprctl falso con shebang")
     def test_cursor_monitor_and_work_area(self):
         with mock.patch.dict(os.environ, self.env):
             self.assertEqual(linux.cursor_pos(), (540, 590))

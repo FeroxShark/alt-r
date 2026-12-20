@@ -431,7 +431,11 @@ class SettingsWindowTests(unittest.TestCase):
         gc.collect()
         gc.disable()
         self.addCleanup(gc.enable)
-        with tempfile.TemporaryDirectory() as d:
+        # Sin el llavero real: en Windows la librería keyring deja un ciclo (excepción -> frame de
+        # SettingsWindow.__init__) que sólo junta el gc, y acá está apagado a propósito.
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch("altr.secrets.available", return_value=False), \
+                mock.patch("altr.secrets.get_api_key", return_value=""):
             win = settings.SettingsWindow(Path(d) / "config.toml", platform=FakePlatform(), demo=True)
             win.view.show()
             self.qapp.processEvents()

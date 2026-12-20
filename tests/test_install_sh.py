@@ -1,5 +1,4 @@
 """Pruebas de install.sh en Linux con HOME/XDG temporales y pacman/curl falsos en el PATH."""
-import fcntl
 import io
 import os
 import shutil
@@ -11,6 +10,11 @@ import textwrap
 import time
 import unittest
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # Windows: install.sh no corre ahí
+    raise unittest.SkipTest("install.sh es sólo para Linux") from None
 
 ROOT = Path(__file__).resolve().parent.parent
 INSTALL_SH = ROOT / "install.sh"
