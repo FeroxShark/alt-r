@@ -156,7 +156,9 @@ args = sys.argv[1:]
 state.setdefault("calls", []).append(args)
 
 def save():
-    state_path.write_text(json.dumps(state), encoding="utf-8")
+    tmp = state_path.with_name(f"{state_path.name}.{os.getpid()}")   # atómico: la prueba lo lee mientras tanto
+    tmp.write_text(json.dumps(state), encoding="utf-8")
+    os.replace(tmp, state_path)
 
 MOD_BITS = {"SHIFT": 1, "CTRL": 4, "ALT": 8, "SUPER": 64}
 
@@ -313,7 +315,9 @@ events = []
 
 def save_log():
     if log_path:
-        Path(log_path).write_text(json.dumps({"pid": os.getpid(), "args": args, "events": events}), encoding="utf-8")
+        tmp = f"{log_path}.{os.getpid()}"   # atómico: la prueba lo lee mientras tanto
+        Path(tmp).write_text(json.dumps({"pid": os.getpid(), "args": args, "events": events}), encoding="utf-8")
+        os.replace(tmp, log_path)
 
 running = True
 def on_term(_s, _f):
